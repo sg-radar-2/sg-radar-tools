@@ -112,6 +112,14 @@ DOOR_EXIT_WIN_S = 0.6    # 처음 이 시간 동안
 DOOR_EXIT_MIN_MOVE = 0.25  # 이만큼 이상 움직였는데
 DOOR_EXIT_RADIAL = 0.8   # 움직임 중 레이더에서 곧장 멀어지는 비율이 이 이상이면 '문에서 나옴'
                          # (실제 외출 0.87~0.96. 0.6이면 1.33m에서 바깥으로 비스듬히 걸어간 통과(1-8, 0.70)도 외출로 봄)
+# --- 설치 환경 보정(calibration.py)으로 벽·기둥 그림자(가려진 곳)를 알 때만 쓰는 값 (보정이 없으면 영향 없음)
+#   움직이다가 가려진 곳 근처에서 사라지면 '멈춘 사람'이나 '나간 사람'으로 바로 정하지 않고,
+#   OCCLUDED_RELINK_S 안에 OCCLUDED_RELINK_DIST 안에서 다시 나타나면 가려진 동안 지나간 같은 사람으로 이어 붙임
+#   (그동안은 직선으로 움직인 것으로 채움). 그 시간이 지나도 안 나타나면 가려진 쪽으로 나간 것(외곽)으로 봄
+OCCLUDED_MARGIN = 0.5
+OCCLUDED_RELINK_S = 20.0
+OCCLUDED_RELINK_DIST = 4.0
+OCCLUDED_DOPPLER_GAIN = 0.55   # 가려진 구간을 채울 때 도플러 = 문 쪽 속도 × 이 값 (scenario_sim과 같은 가정)
 
 SIM_REGION = dict(xmin=-3.5, xmax=3.5, ymin=0.0, ymax=4.0, fov_deg=90.0, yaw_deg=0.0)  # 가짜 데이터용
 
@@ -288,10 +296,15 @@ def clip_to_region(tr: "Track", region: Region, min_frames: int = 10) -> bool:
     if m.sum() < min_frames:
         return False
     # 같은 레이더 ID인데 영역 밖에 나갔다가 다시 들어온 시각 (반복 접근에서 레이더가 영역 밖까지 계속 잡는 경우)
+    # 보정된 영역(calibration)은 레이더가 문 옆에 있으면 문 앞에 선 사람이 시야각 끝에서 들락날락할 수 있어서,
+    # 외곽 근처에서 나갔고 REENTRY_MIN_OUT_S 넘게 밖에 있었을 때만 다시 들어온 것으로 셈 (보정이 없으면 원래대로)
     idx = np.where(m)[0]
     jumps = np.where(np.diff(idx) > 1)[0]
+    min_out = float(getattr(region, "reentry_min_out_s", 0.3))
+    need_edge = bool(getattr(region, "reentry_needs_edge", False))
     tr.reentries = [float(tr.t_abs[idx[j + 1]]) for j in jumps
-                    if tr.t_abs[idx[j + 1]] - tr.t_abs[idx[j]] >= 0.3]
+                    if tr.t_abs[idx[j + 1]] - tr.t_abs[idx[j]] >= min_out
+                    and (not need_edge or float(region.edge_dist(tr.x[idx[j]], tr.y[idx[j]])) < EDGE_MARGIN + 0.3)]
     for name in ("t_abs", "x", "y", "status", "dop", "dstd", "hidden"):
         setattr(tr, name, getattr(tr, name)[m])
     if tr.truth_motion is not None:
@@ -307,6 +320,8 @@ def rows_from_pcr(path: str | Path) -> list[dict]:
     import importlib.util
     import sys as _sys
     src = HERE.parent / "pcr" / "to_numpy_gui.pyw"
+    if not src.exists() and getattr(_sys, "frozen", False):      # EXE로 묶었을 때 (PyInstaller)
+        src = Path(getattr(_sys, "_MEIPASS", HERE)) / "pcr" / "to_numpy_gui.pyw"
     if "to_numpy_gui" in _sys.modules:
         tn = _sys.modules["to_numpy_gui"]
     else:
@@ -534,24 +549,52 @@ def situation_features(tr: Track, region: "Region | None" = None, entry_times=No
     tr.sfeat = F
     fin = F[-1].copy()
     # 녹화가 끝나기 전에 사라졌을 때만 '사라짐' (끝까지 보이거나 멈춘 채 남아 있으면 아님)
-    gone = bool(tr.t_abs[-1] < tr.session_end - 0.5)
+    end_kind = _tail_kind(tr, region)                 # 문이 외곽보다 우선
+    gone = _gone(tr, end_kind)
     ix = SITUATION_FEATURES.index
     fin[ix("ended")] = float(gone)
-    end_kind = _end_kind(*_tail(tr), region)          # 문이 외곽보다 우선
     fin[ix("ended_at_door")] = float(gone and end_kind == "door")
-    fin[ix("ended_at_edge")] = float(gone and end_kind == "edge")
+    # 가려진 곳으로 사라지고 OCCLUDED_RELINK_S 동안 안 나타나면 가려진 쪽으로 나간 것 (보정이 있을 때만 생김)
+    fin[ix("ended_at_edge")] = float(gone and end_kind in ("edge", "occluded"))
     tr.final_feat = fin
 
 
 # =========================================================================== 트랙 잇기
 
+def _door_r(region) -> float:
+    """문 진입 반경 (보정값에 문 진입 반경이 있으면 그 값, 없으면 DOOR_ENTER_R)"""
+    return float(getattr(region, "door_r", DOOR_ENTER_R))
+
+
+def _near_shadow(x, y, region) -> bool:
+    """벽·기둥 그림자(가려진 곳) 근처인지. 보정된 측정 영역(calibration.CalibratedRegion)에만 있음"""
+    f = getattr(region, "shadow_dist", None)
+    return f is not None and float(f(x, y)) < OCCLUDED_MARGIN
+
+
 def _end_kind(x, y, region: "Region | None") -> str:
-    """사라지거나 나타난 위치의 종류: door(문) / edge(외곽) / inside(영역 안)"""
-    if math.hypot(x, y) < DOOR_ENTER_R:
+    """사라지거나 나타난 위치의 종류: door(문) / edge(외곽) / occluded(가려진 곳 근처, 보정 있을 때만) / inside(영역 안)"""
+    if math.hypot(x, y) < _door_r(region):
         return "door"
     if region is not None and float(region.edge_dist(x, y)) < EDGE_MARGIN:
         return "edge"
+    if _near_shadow(x, y, region):
+        return "occluded"
     return "inside"
+
+
+def _tail_kind(tr: "Track", region: "Region | None") -> str:
+    """사라진 곳의 종류. 가려진 곳 근처라도 멈추면서 사라졌으면 그 자리에 멈춘 사람(inside)"""
+    kind = _end_kind(*_tail(tr), region)
+    if kind == "occluded" and _was_stopping(tr):
+        return "inside"
+    return kind
+
+
+def _gone(tr: "Track", kind: str | None = None) -> bool:
+    """녹화(지금 시각) 끝 전에 사라졌는지. 가려진 곳으로 사라졌으면 OCCLUDED_RELINK_S를 기다린 뒤에 사라진 것으로 봄"""
+    wait = OCCLUDED_RELINK_S if kind == "occluded" else 0.5
+    return bool(tr.t_abs[-1] < tr.session_end - wait)
 
 
 def _tail(tr: Track, k: int = 5):
@@ -568,7 +611,8 @@ def _head_kind(tr: Track, region: "Region | None") -> str:
     처음 DOOR_EXIT_WIN_S초 동안 레이더에서 곧장 멀어지면 문에서 나온 것으로 본다."""
     r0 = math.hypot(float(tr.x[0]), float(tr.y[0]))     # 처음 잡힌 순간 (빨리 멀어지므로 평균 말고 첫 프레임)
     move, radial = _head_motion(tr)
-    if r0 <= DOOR_APPEAR_R:
+    scale = _door_r(region) / DOOR_ENTER_R                # 보정에서 문 진입 반경을 키웠으면 같은 비율로 (기본 1)
+    if r0 <= DOOR_APPEAR_R * scale:
         # 문 바로 앞에서 잡혔어도 옆으로 지나가고 있었으면 문에서 나온 게 아님 (문 앞을 스쳐 간 통과)
         # 거의 안 움직였거나 프레임이 모자라면 방향을 알 수 없으니 문에서 나온 것으로 봄
         if move < DOOR_EXIT_MIN_MOVE or radial >= DOOR_APPEAR_RADIAL:
@@ -577,7 +621,7 @@ def _head_kind(tr: Track, region: "Region | None") -> str:
     kind = _end_kind(hx, hy, region)
     if kind == "door":
         return kind
-    if r0 < DOOR_EXIT_R and move >= DOOR_EXIT_MIN_MOVE and radial >= DOOR_EXIT_RADIAL:
+    if r0 < DOOR_EXIT_R * scale and move >= DOOR_EXIT_MIN_MOVE and radial >= DOOR_EXIT_RADIAL:
         return "door"
     return kind
 
@@ -615,6 +659,18 @@ def _hidden_block(tr: Track, t0: float, t1: float, x: float, y: float):
                 dop=np.zeros(n), dstd=np.full(n, np.nan), hidden=np.ones(n, dtype=bool))
 
 
+def _moving_block(tr: Track, t0: float, t1: float, x0: float, y0: float, x1: float, y1: float):
+    """t0~t1 사이를 (x0, y0) → (x1, y1) 직선으로 움직인 프레임으로 채울 배열들 (가려진 곳을 지나간 사람).
+    정지가 아니라 움직임이므로 hidden=False, 도플러는 문 쪽 속도로 만듦"""
+    ts = np.arange(t0 + HIDDEN_STEP_S, t1, HIDDEN_STEP_S)
+    n = len(ts)
+    a = (ts - t0) / max(t1 - t0, 1e-6)
+    x, y = x0 + (x1 - x0) * a, y0 + (y1 - y0) * a
+    vr = np.gradient(np.hypot(x, y), ts) if n > 1 else np.zeros(n)
+    return dict(t_abs=ts, x=x, y=y, status=np.full(n, tr.status[-1]), dop=OCCLUDED_DOPPLER_GAIN * vr,
+                dstd=np.full(n, np.nan), hidden=np.zeros(n, dtype=bool))
+
+
 def _concat(a: Track, block: dict | None, b: Track | None) -> None:
     """a 뒤에 block(안 보이는 구간)과 b를 이어 붙인다 (a를 직접 바꿈)."""
     has_block = bool(block) and len(block["t_abs"]) > 0
@@ -650,10 +706,10 @@ def _link_sequential(trs: list[Track], region: "Region | None") -> list[Track]:
         hx, hy = _head(tr)
         # 잇기는 위치로만 판단 (멈췄던 사람이 문 반대쪽으로 다시 걸어가는 것도 '문에서 나옴'처럼 보일 수 있음)
         head_kind = _end_kind(hx, hy, region)
-        best, best_d, best_re = None, math.inf, False
+        best, best_d, best_mode = None, math.inf, None
         for p in people:
             tx, ty = _tail(p)
-            tail_kind = _end_kind(tx, ty, region)
+            tail_kind = _tail_kind(p, region)
             gap = tr.t_abs[0] - p.t_abs[-1]
             if gap < -0.5:
                 continue
@@ -661,24 +717,34 @@ def _link_sequential(trs: list[Track], region: "Region | None") -> list[Track]:
             if tail_kind == "edge":
                 # 외곽으로 나갔던 사람이 그 근처로 다시 들어옴 (문에서 나온 사람은 아님)
                 ok = head_kind != "door" and gap <= REENTRY_MAX_GAP_S and d <= REENTRY_DIST
-                re = True
+                mode = "reentry"
             elif head_kind == "edge":
-                ok, re = False, False                  # 외곽에서 새로 들어온 사람
+                ok, mode = False, None                 # 외곽에서 새로 들어온 사람
+            elif tail_kind == "occluded":
+                # 움직이다가 벽·기둥 그림자로 들어간 사람이 그 근처에서 다시 나타남 (보정이 있을 때만)
+                ok = head_kind in ("occluded", "inside") and gap <= OCCLUDED_RELINK_S and d <= OCCLUDED_RELINK_DIST
+                mode = "occluded"
             elif head_kind == "inside" and tail_kind == "inside":
-                ok, re = gap <= STITCH_MAX_GAP_S and d <= STITCH_DIST, False   # 영역 안에서 멈췄다가 다시 움직임
+                ok, mode = gap <= STITCH_MAX_GAP_S and d <= STITCH_DIST, "hidden"   # 영역 안에서 멈췄다가 다시 움직임
             else:
-                ok, re = gap <= DOOR_RELINK_S and d <= STITCH_DIST, False      # 문 앞 등에서 잠깐 놓쳤다가 다시 잡음
+                ok, mode = gap <= DOOR_RELINK_S and d <= STITCH_DIST, "hidden"      # 문 앞 등에서 잠깐 놓쳤다가 다시 잡음
             if ok and d < best_d:
-                best, best_d, best_re = p, d, re
+                best, best_d, best_mode = p, d, mode
         if best is None:
             people.append(tr)
             continue
         tx, ty = _tail(best)
         gap = tr.t_abs[0] - best.t_abs[-1]
-        if best_re:
+        if best_mode == "reentry":
             # 외곽 밖에 나가 있던 동안은 비워 둠 (정지로 세지 않음). 다시 들어온 시각을 기록
             best.entry_times = (best.entry_times or []) + [float(tr.t_abs[0])]
             _concat(best, None, tr)
+            continue
+        if best_mode == "occluded":
+            # 가려진 동안은 직선으로 지나간 것으로 채움 (멈춤으로 세지 않음, 새로 나타난 것으로도 세지 않음)
+            block = (_moving_block(best, best.t_abs[-1], tr.t_abs[0], tx, ty, hx, hy)
+                     if gap > 2 * HIDDEN_STEP_S else None)
+            _concat(best, block, tr)
             continue
         block = _hidden_block(best, best.t_abs[-1], tr.t_abs[0], tx, ty) if gap > 2 * HIDDEN_STEP_S else None
         _concat(best, block, tr)
@@ -761,7 +827,7 @@ def stitch(tracks: list[Track], region: "Region | None") -> list[Track]:
     for p in people:
         tx, ty = _tail(p)
         end = min(p.session_end, p.t_abs[-1] + STITCH_MAX_GAP_S)
-        if (_end_kind(tx, ty, region) == "inside" and _was_stopping(p)
+        if (_tail_kind(p, region) == "inside" and _was_stopping(p)
                 and end - p.t_abs[-1] > 2 * HIDDEN_STEP_S):
             _concat(p, _hidden_block(p, p.t_abs[-1], end, tx, ty), None)
     return people
@@ -1126,18 +1192,25 @@ def model_region(models) -> "Region | None":
     return Region(**r) if r else None
 
 
-def analyze(tracks: list[Track], models: Models) -> list[Track]:
+def analyze(tracks: list[Track], models: Models, calib=None) -> list[Track]:
     """트랙들(원본은 그대로)을 영역으로 자르고, 같은 사람을 이어 붙인 뒤 판정한다.
-    돌려주는 목록: 영역 안 사람들 + 영역 밖 트랙들(판정 안 함)."""
+    돌려주는 목록: 영역 안 사람들 + 영역 밖 트랙들(판정 안 함).
+    calib: 설치 환경 보정 (calibration.Calibration). 주면 트랙을 문 중심 좌표로 바꾸고(위치·도플러)
+           보정된 측정 영역(외곽·가려진 곳)으로 판정한다. 결정 트리와 특징 32개는 그대로 쓴다.
+           없거나 항등(레이더가 문에 붙어서 정면, 구조물 정보 없음)이면 지금과 똑같이 동작한다."""
     check_model(models)
-    region = model_region(models)            # 학습할 때 쓴 측정 영역을 그대로 사용
+    if calib is not None and not calib.is_identity():
+        tracks = calib.apply(tracks)         # 문 좌표의 복사본 (원본은 그대로)
+        region = calib.region()
+    else:
+        region = model_region(models)        # 학습할 때 쓴 측정 영역을 그대로 사용
     watch_r = getattr(models, "watch_r", WATCH_R)
     inside, outside = assemble(tracks, region, models.motion)
     for tr in outside:
         tr.out_of_range = True
     for tr in inside:
         tr.out_of_range = bool(tr.r.min() > watch_r)
-    return predict(inside + outside, models)
+    return predict(inside + outside, models, region=region)
 
 
 # 상황 정의로 정해진 조건. 결정 트리 확률이 높아도 이 조건을 어기는 상황은 고르지 않는다.
@@ -1207,6 +1280,9 @@ def places_text() -> str:
             f"레이더에서 곧장 멀어지는 방향\n"
             f"문으로 사라짐: 레이더 {DOOR_ENTER_R:g}m 안에서 사라짐\n"
             f"외곽: 측정 영역 좌우·먼 쪽 끝, 시야각 끝에서 {EDGE_MARGIN:g}m 안\n"
+            f"설치 환경 보정(calibration.json)을 쓰면: 거리는 레이더 대신 감시할 현관문 기준, 외곽은 시야각 끝 중 걸어서 "
+            f"나갈 수 있는 곳과 보이는 계단·엘리베이터·다른 현관, 벽·기둥 그림자(가려진 곳)로 움직이다 사라지면 "
+            f"{OCCLUDED_RELINK_S:g}초 안에 {OCCLUDED_RELINK_DIST:g}m 안에서 다시 나타나는지 기다림\n"
             f"최종 판정: 이상 행동 1순위, 정상 행동 2순위, 같은 순위면 확률이 높은 것. 예외: {over}")
 
 
@@ -1306,8 +1382,12 @@ def priority_ties(cands: dict, best: str) -> list[str]:
     return [k for k, v in cands.items() if k != best and k in ABNORMAL and p(v) == p(cands[best])]
 
 
-def predict(tracks: list[Track], models: Models) -> list[Track]:
+_MODEL_REGION = object()
+
+
+def predict(tracks: list[Track], models: Models, region=_MODEL_REGION) -> list[Track]:
     """특징까지 계산된 트랙들에 상황 트리 판정과 카메라 촬영을 붙인다.
+    region: 근거 설명에 쓸 측정 영역 (생략하면 모델의 영역, analyze가 보정된 영역을 넘김)
     결정 트리 확률 중 RULES를 어기는 상황은 빼고 고른다.
 
     최종 판정 (한 사람에게 여러 행동이 나올 수 있음):
@@ -1366,7 +1446,7 @@ def predict(tracks: list[Track], models: Models) -> list[Track]:
                             f"다음으로 확률 높은 {tr.final_pred} {tr.final_prob:.0%}")
         else:
             why = "; ".join(rule_violations(str(raw_best), tr.final_feat, True))
-            path = describe_path(tr, model_region(models))
+            path = describe_path(tr, model_region(models) if region is _MODEL_REGION else region)
             tr.rule_note = (f"결정 트리 1순위는 {raw_best} {fp.max():.0%}였지만 {raw_best}의 조건 '{why}'에 안 맞음 ("
                             f"{path}) → 조건을 지키는 다음 순위 {tr.final_pred} {tr.final_prob:.0%}{up_note}")
         if short_note and raw_best != tr.final_pred:
@@ -1491,14 +1571,24 @@ def recording_labels(tracks: list[Track]) -> list[str]:
     return [best] + priority_ties(cands, best)
 
 
+HEAD_TEXT = {"door": "문에서 나옴", "edge": "외곽에서 들어옴", "inside": "영역 안에서 나타남",
+             "occluded": "가려진 곳에서 나타남"}
+END_TEXT = {"door": "문으로 사라짐", "edge": "외곽으로 나감", "inside": "영역 안에서 사라짐",
+            "occluded": "가려진 쪽으로 나감"}
+
+
 def describe_path(tr: Track, region: "Region | None") -> str:
     """'외곽에서 들어옴(1.8m) → 문으로 사라짐(0.5m)' 같은 한 줄 설명"""
     hx, hy = _head(tr)
     tx, ty = _tail(tr)
-    a = {"door": "문에서 나옴", "edge": "외곽에서 들어옴", "inside": "영역 안에서 나타남"}[_head_kind(tr, region)]
-    gone = bool(tr.t_abs[-1] < tr.session_end - 0.5)
-    b = ({"door": "문으로 사라짐", "edge": "외곽으로 나감", "inside": "영역 안에서 사라짐"}[_end_kind(tx, ty, region)]
-         if gone else "녹화 끝까지 있음")
+    a = HEAD_TEXT[_head_kind(tr, region)]
+    kind = _tail_kind(tr, region)
+    if _gone(tr, kind):
+        b = END_TEXT[kind]
+    elif kind == "occluded" and _gone(tr):
+        b = "가려진 곳으로 들어감(다시 나타나는지 기다리는 중)"
+    else:
+        b = "녹화 끝까지 있음"
     return f"{a}({math.hypot(hx, hy):.1f}m) → {b}({math.hypot(tx, ty):.1f}m)"
 
 
@@ -1546,12 +1636,9 @@ def observations(tr: Track, i: int, n_people: int, ended: bool = False,
                 f"잠깐 ({stay:.1f}초)" if stay > 0 else "-")
     if tr.hidden is not None and tr.hidden[i]:
         stay_txt += "  · 레이더가 놓침 → 그 자리에 멈춰 있다고 봄"
-    kind_txt = {"door": "문에서 나옴", "edge": "외곽에서 들어옴", "inside": "영역 안에서 나타남"}
-    where = kind_txt[_head_kind(tr, region)]
+    where = HEAD_TEXT[_head_kind(tr, region)]
     if ended:
-        end = _end_kind(*_tail(tr), region)
-        where += " → " + {"door": "문으로 사라짐", "edge": "외곽으로 나감",
-                          "inside": "영역 안에서 사라짐"}[end]
+        where += " → " + END_TEXT[_tail_kind(tr, region)]
     return [
         ("거리", f"{zone} ({r:.2f} m)"),
         ("움직임 (트리)", str(tr.motion[i])),
