@@ -11,7 +11,11 @@
 실행: situation_viewer.pyw 더블클릭 (처음 한 번은 결정 트리 학습에 10초 정도 걸림)
       '파일 열기...'에서 .pcr/CSV를 여러 개 고르거나 '폴더 열기...'로 폴더의 .pcr을 한꺼번에 열 수 있습니다.
       보고 있는 파일을 먼저 읽고, 나머지는 뒤에서 다음 파일부터 차례로 읽어 둡니다 (◀ ▶ 또는 PageUp/PageDown).
-      명령줄: python tools/behavior/situation_viewer.pyw a.pcr b.pcr --model models/x.pkl
+      '● 실시간 (Radar Studio)': Radar Studio가 센서에 연결돼 있으면 UDP 127.0.0.1:29190으로 받은 데이터를
+      0.5초마다 판정해서 최신 시각을 따라가며 보여줍니다 (live_source.py, radar-studio/src/device/live_relay.cpp).
+      '보정 열기...': 설치 도우미(radar_install_assist.pyw)에서 저장한 calibration.json을 적용해서
+      레이더가 문에서 떨어져 설치된 녹화·실시간 데이터도 문 기준 좌표로 판정합니다 (calibration.py).
+      명령줄: python tools/behavior/situation_viewer.pyw a.pcr b.pcr --model models/x.pkl --calib calibration.json
 필요: numpy, matplotlib, scikit-learn  (pip install numpy matplotlib scikit-learn)
 """
 
@@ -22,6 +26,7 @@ import queue
 import re
 import sys
 import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -56,8 +61,9 @@ matplotlib.use("TkAgg")
 from matplotlib import font_manager  # noqa: E402
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
-from matplotlib.patches import Circle, Rectangle  # noqa: E402
+from matplotlib.patches import Circle, Polygon, Rectangle  # noqa: E402
 
+import live_source as L  # noqa: E402
 import scenario_sim as S  # noqa: E402
 import situation_core as C  # noqa: E402
 
@@ -79,12 +85,17 @@ DEFAULT_VIEW = {"xmin": -3.2, "xmax": 3.2, "ymin": 0.0, "ymax": 5.2, "fov": 90.0
 VIEW_MARGIN = 0.6           # 표시 영역 바깥으로 이만큼 더 보여줌 (영역 밖 트랙도 보이게)
 SHOW_AFTER_END_S = 3.0
 TICK_MS = 60
+LIVE_TICK_MS = 500          # 실시간: 이 간격으로 새 데이터를 판정하고 다시 그림
+LIVE_WINDOW_S = 180.0       # 실시간: 최근 이 시간만 판정·표시 (길수록 판정이 느려짐)
+LIVE_NAME = "실시간 (Radar Studio)"
 
 
 class Viewer(ttk.Frame):
-    def __init__(self, master, initial=None, model_path: str | None = None):
+    def __init__(self, master, initial=None, model_path: str | None = None, calib_path: str | None = None):
         super().__init__(master)
         self.models: C.Models | None = None
+        self.calib = None                 # 설치 환경 보정 (calibration.Calibration), 없으면 레이더 = 문
+        self._calib_path = calib_path
         # 연 파일들: {"name", "path", "rows"(가짜 시나리오만), "raw"(판정 전 트랙), "tracks"(판정 결과),
         #             "gen"(어느 모델로 판정했는지), "busy", "error"}
         self.sources: list[dict] = []
@@ -102,6 +113,13 @@ class Viewer(ttk.Frame):
         self.demo_seed = 7
         self._slider_lock = False
         self._panel_cache = ""
+        # 실시간 (Radar Studio → UDP)
+        self.live: L.LiveReceiver | None = None
+        self._live_busy = False
+        self._live_result = None          # 뒤 스레드가 판정을 끝내면 (tracks, gen, latest_t, error)
+        self._live_done = (-1, -1)        # 마지막으로 판정한 (수신 version, 모델 gen)
+        self._live_cams: set = set()      # 이미 알린 촬영 (소리 한 번만)
+        self._live_follow = True          # 슬라이더가 끝에 있으면 최신을 따라감
         self._build()
         self._model_path = model_path     # 시작할 때 열 모델 (train_situation_gui에서 넘겨줌)
         self.after(100, lambda: self._load_models(initial))
@@ -113,9 +131,15 @@ class Viewer(ttk.Frame):
         ttk.Button(bar, text="파일 열기...", command=self.pick_files).pack(side="left")
         ttk.Button(bar, text="폴더 열기...", command=self.pick_folder).pack(side="left", padx=(4, 0))
         ttk.Button(bar, text="가짜 시나리오", command=self.load_demo).pack(side="left", padx=4)
+        self.live_btn = ttk.Button(bar, text="● 실시간 (Radar Studio)", command=self.toggle_live)
+        self.live_btn.pack(side="left", padx=(0, 4))
         ttk.Button(bar, text="모델 열기...", command=self.pick_model).pack(side="left")
         ttk.Button(bar, text="가짜 데이터로 다시 학습",
                    command=lambda: self._load_models(None, force=True)).pack(side="left", padx=4)
+        ttk.Button(bar, text="보정 열기...", command=self.pick_calib).pack(side="left")
+        self.calib_off_btn = ttk.Button(bar, text="보정 끄기", command=lambda: self._set_calib(None, ""),
+                                        state="disabled")
+        self.calib_off_btn.pack(side="left", padx=(2, 4))
         self.path_var = tk.StringVar(value="결정 트리를 준비하는 중...")
         ttk.Label(bar, textvariable=self.path_var, foreground="#555").pack(side="left", padx=10)
         self.model_var = tk.StringVar(value="")
@@ -273,6 +297,9 @@ class Viewer(ttk.Frame):
                 except Exception as exc:
                     messagebox.showerror("모델 열기 실패", str(exc))
                 self._model_path = None
+            if self._calib_path:
+                self._open_calib(self._calib_path)
+                self._calib_path = None
             if initial:
                 self.open_files(initial)
             elif not self.sources:
@@ -286,10 +313,54 @@ class Viewer(ttk.Frame):
             self.gen += 1                 # 열려 있는 파일은 새 모델로 다시 판정
             self._cv.notify_all()
         self.model_var.set(f"모델: {name}")
-        reg = C.model_region(models)
-        self.region_var.set(f"판정 영역(모델): {reg.text()}" if reg else "판정 영역(모델): 제한 없음")
+        self._show_region_text()
         self.tree_text.delete("1.0", "end")
         self.tree_text.insert("1.0", self.models.report)
+        if self.sources:
+            self.select_source(self.cur)
+
+    # ------------------------------------------------------------------ 설치 환경 보정
+    def _calibrated(self) -> bool:
+        return self.calib is not None and not self.calib.is_identity()
+
+    def _region(self):
+        """판정에 쓰는 측정 영역: 보정이 있으면 보정된 영역(문 좌표), 없으면 모델의 영역"""
+        return self.calib.region() if self._calibrated() else C.model_region(self.models)
+
+    def _show_region_text(self):
+        if self._calibrated():
+            self.region_var.set(f"판정 영역: {self.calib.region().text()}")
+            return
+        reg = C.model_region(self.models) if self.models is not None else None
+        self.region_var.set(f"판정 영역(모델): {reg.text()}" if reg else "판정 영역(모델): 제한 없음")
+
+    def pick_calib(self):
+        p = filedialog.askopenfilename(title="설치 환경 보정 열기 (calibration.json)", initialdir=C.HERE,
+                                       filetypes=[("보정", "*.json"), ("모든 파일", "*.*")])
+        if p:
+            self._open_calib(p)
+
+    def _open_calib(self, path):
+        try:
+            import calibration as K
+            calib = K.Calibration.load(path)
+            calib.region()                 # 측정 영역을 미리 계산 (실패하면 여기서 알림)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("보정 열기 실패", f"{type(exc).__name__}: {exc}")
+            return
+        self._set_calib(calib, Path(path).name)
+
+    def _set_calib(self, calib, name):
+        with self._cv:
+            self.calib = calib
+            self.gen += 1                  # 열려 있는 파일은 새 보정으로 다시 판정
+            self._cv.notify_all()
+        self.calib_off_btn.configure(state="normal" if calib is not None else "disabled")
+        if calib is not None:
+            self.model_var.set(self.model_var.get().split("  ·  보정")[0] + f"  ·  보정: {name}")
+        else:
+            self.model_var.set(self.model_var.get().split("  ·  보정")[0])
+        self._show_region_text()
         if self.sources:
             self.select_source(self.cur)
 
@@ -330,13 +401,137 @@ class Viewer(ttk.Frame):
         self.open_files([str(p) for p in ps])
 
     def open_files(self, paths):
+        self.stop_live()
         self._set_sources([{"name": Path(p).name, "path": str(p)} for p in paths])
 
     def load_demo(self, first=False):
+        self.stop_live()
         if not first:
             self.demo_seed += 1
         rows = [{k: str(v) for k, v in r.items()} for r in S.demo_sessions(self.demo_seed)]
         self._set_sources([{"name": f"가짜 시나리오 (seed {self.demo_seed})", "path": None, "rows": rows}])
+
+    # ------------------------------------------------------------------ 실시간 (Radar Studio)
+    def toggle_live(self):
+        if self.live is not None:
+            self.stop_live()
+            return
+        if self.models is None:
+            messagebox.showinfo("실시간", "결정 트리를 준비하는 중입니다. 잠시 후 다시 눌러주세요.")
+            return
+        rx = L.LiveReceiver(window_s=LIVE_WINDOW_S)
+        try:
+            rx.start()
+        except OSError as exc:
+            messagebox.showerror("실시간 연결 실패",
+                                 f"UDP {L.DEFAULT_PORT} 포트를 열지 못했습니다. 다른 뷰어 창이 이미 실시간으로 "
+                                 f"받고 있는지 확인하세요.\n\n{exc}")
+            return
+        self.live = rx
+        self._live_busy, self._live_result, self._live_done = False, None, (-1, -1)
+        self._live_cams, self._live_follow = set(), True
+        self.live_btn.configure(text="■ 실시간 끄기")
+        self._set_sources([{"name": LIVE_NAME, "path": None, "live": True}])
+        self.after(LIVE_TICK_MS, self._live_tick)
+
+    def stop_live(self):
+        if self.live is None:
+            return
+        self.live.stop()
+        self.live = None
+        self.live_btn.configure(text="● 실시간 (Radar Studio)")
+        for s_ in self.sources:
+            if s_.get("live"):
+                s_["name"] = LIVE_NAME + " - 멈춤 (마지막 화면)"
+        self.file_combo["values"] = [s_["name"] for s_ in self.sources]
+        if self.sources:
+            self.file_combo.current(max(self.cur, 0))
+        self.load_var.set("실시간 수신을 껐습니다.")
+
+    def _live_source(self):
+        return next((s_ for s_ in self.sources if s_.get("live")), None)
+
+    def _live_tick(self):
+        rx = self.live
+        if rx is None:
+            return
+        src = self._live_source()
+        if src is None:
+            self.stop_live()
+            return
+        # 뒤 스레드가 끝낸 판정 반영
+        res, self._live_result = self._live_result, None
+        if res is not None:
+            tracks, gen, err, now_t = res
+            if err:
+                self.load_var.set(f"실시간 판정 오류: {err}")
+            elif gen == self.gen:
+                src["tracks"], src["gen"], src["now_t"] = tracks, gen, now_t
+                if self.sources and self.sources[self.cur] is src:
+                    self._show_live()
+        # 센서 설정이 오면 표시 영역도 그 설정으로
+        if rx.spec and src.get("spec") != rx.spec:
+            src["spec"] = dict(rx.spec)
+            if self.follow_file.get() and self.sources[self.cur] is src:
+                self._fill_view_from_file()
+        # 상태 줄
+        if rx.error:
+            self.load_var.set(f"실시간 수신 오류: {rx.error}")
+        elif not rx.frames:
+            self.load_var.set(f"Radar Studio 기다리는 중 (UDP {L.DEFAULT_PORT})")
+        else:
+            age = time.monotonic() - rx.last_rx
+            self.load_var.set(f"● 수신 중  {rx.frames}프레임"
+                              + (f"  (마지막 수신 {age:.0f}초 전 - Studio 연결 확인)" if age > 2 else ""))
+        # 새 데이터(또는 새 모델)가 있으면 뒤에서 다시 판정
+        rows, ver = rx.snapshot()
+        if not self._live_busy and rows and (ver, self.gen) != self._live_done:
+            self._live_busy, self._live_done = True, (ver, self.gen)
+            models, gen, now_t, calib = self.models, self.gen, rx.t, self.calib
+
+            def work():
+                try:
+                    raw = C.tracks_from_rows(rows)
+                    for tr in raw:
+                        tr.session_end = now_t      # 마지막 행이 아니라 지금 시각이 '녹화 끝' (사라진 사람을 사라졌다고 봄)
+                    self._live_result = (C.analyze(raw, models, calib=calib), gen, None, now_t)
+                except Exception as exc:  # noqa: BLE001
+                    self._live_result = (None, gen, f"{type(exc).__name__}: {exc}", now_t)
+                finally:
+                    self._live_busy = False
+
+            threading.Thread(target=work, daemon=True).start()
+        self.after(LIVE_TICK_MS, self._live_tick)
+
+    def _show_live(self):
+        """실시간 판정 결과를 그림. 슬라이더가 끝에 있으면 최신 시각을 따라감."""
+        src = self._live_source()
+        tracks = (src or {}).get("tracks") or []
+        now_t = float((src or {}).get("now_t", 0.0))
+        if not tracks:
+            self._show_message(f"최근 {LIVE_WINDOW_S:.0f}초 동안 잡힌 사람이 없습니다. (수신 중)")
+            return
+        self.session_combo["values"] = [L.SESSION]
+        self.session_var.set(L.SESSION)
+        self.session_tracks = tracks
+        self.t_hi = max(now_t, 1.0)
+        self.t_lo = max(0.0, self.t_hi - LIVE_WINDOW_S)
+        self.time_scale.configure(from_=self.t_lo, to=self.t_hi)
+        self._cams = sorted(((c["t"], tr, c) for tr in tracks for c in tr.cameras), key=lambda e: e[0])
+        self.cam_list.delete(0, "end")
+        for t, tr, c in self._cams:
+            self.cam_list.insert("end", f"[촬영] {t - self.t_hi:6.1f}초  {C.track_name(tr)}  "
+                                        f"{c['situation']} ({c['prob']:.0%})")
+        if not self._cams:
+            self.cam_list.insert("end", f"(최근 {LIVE_WINDOW_S:.0f}초 동안 촬영 없음)")
+        cur = {(round(t, 1), c["situation"]) for t, _, c in self._cams}
+        if cur - self._live_cams:
+            self.bell()                   # 새 촬영 알림
+        self._live_cams = cur             # 창(180초) 밖으로 나간 촬영은 잊음 (계속 쌓이지 않게)
+        keep = self.cur_t
+        self._setup_axes()
+        self.cur_t = self.t_hi if self._live_follow else min(max(keep, self.t_lo), self.t_hi)
+        self._render()
 
     def _set_sources(self, items):
         self._stop()
@@ -368,7 +563,13 @@ class Viewer(ttk.Frame):
             self._fill_view_from_file()
         self.file_combo.current(i)
         self.path_var.set(f"{i + 1}/{len(self.sources)}  {src['name']}")
-        if src["error"]:
+        if src.get("live"):
+            if src["tracks"] is None:
+                self._show_message(f"Radar Studio에서 데이터를 기다리는 중... (UDP 127.0.0.1:{L.DEFAULT_PORT})\n"
+                                   "Radar Studio에서 센서(또는 Radar Emulator)에 연결하면 바로 보입니다.")
+            else:
+                self._show_live()
+        elif src["error"]:
             self._show_message(f"읽지 못했습니다: {src['error']}")
         elif src["tracks"] is None or src["gen"] != self.gen:
             self._show_message("불러오는 중...")
@@ -457,6 +658,8 @@ class Viewer(ttk.Frame):
         for k in range(n):
             i = (start + k) % n
             s_ = self.sources[i]
+            if s_.get("live"):                # 실시간은 _live_tick이 따로 판정
+                continue
             if not s_["busy"] and s_["error"] is None and s_["gen"] != self.gen:
                 return i
         return None
@@ -470,14 +673,14 @@ class Viewer(ttk.Frame):
                     i = self._next_job()
                 src = self.sources[i]
                 src["busy"] = True
-                gen, models, owner = self.gen, self.models, self.sources
+                gen, models, calib, owner = self.gen, self.models, self.calib, self.sources
             try:
                 raw = src["raw"]
                 if raw is None:                       # 처음 한 번만 파일을 읽음
                     rows = src["rows"] if src["rows"] is not None else C.load_rows(src["path"])
                     raw = C.tracks_from_rows(rows)
-                # 판정은 복사본에 (모델을 바꿔도 원본 트랙은 그대로 두고 다시 판정)
-                tracks = C.analyze([copy.copy(tr) for tr in raw], models)
+                # 판정은 복사본에 (모델·보정을 바꿔도 원본 트랙은 그대로 두고 다시 판정)
+                tracks = C.analyze([copy.copy(tr) for tr in raw], models, calib=calib)
                 self._q.put((owner, i, gen, raw, tracks, None))
             except Exception as exc:  # noqa: BLE001
                 self._q.put((owner, i, gen, None, None, f"{type(exc).__name__}: {exc}"))
@@ -504,9 +707,12 @@ class Viewer(ttk.Frame):
                     self.select_source(i)
         except queue.Empty:
             pass
-        done = sum(1 for s_ in self.sources if (s_["gen"] == self.gen) or s_["error"])
-        total = len(self.sources)
-        if total > 1 or done < total:
+        files = [s_ for s_ in self.sources if not s_.get("live")]   # 실시간 상태는 _live_tick이 표시
+        done = sum(1 for s_ in files if (s_["gen"] == self.gen) or s_["error"])
+        total = len(files)
+        if not files:
+            pass
+        elif total > 1 or done < total:
             self.load_var.set(f"판정 완료 {done}/{total}" + ("" if done == total else "  (뒤에서 읽는 중)"))
         else:
             self.load_var.set("")
@@ -541,29 +747,32 @@ class Viewer(ttk.Frame):
         ax = self.ax
         ax.clear()
         ax.set_axis_on()
-        v = self._view()
-        ax.set_xlim(v.xmin - VIEW_MARGIN, v.xmax + VIEW_MARGIN)
-        ax.set_ylim(min(v.ymin, 0.0) - 0.4, v.ymax + VIEW_MARGIN)
         ax.set_aspect("equal", adjustable="box")
-        ax.set_title("위에서 본 모습 (레이더 = 문)", fontsize=11)
-        ax.set_xlabel("x (m) 좌우")
-        ax.set_ylabel("y (m) 앞")
         ax.grid(True, alpha=0.3)
-        # 측정 영역 (박스) + 시야각 (레이더에서 뻗는 점선)
-        ax.add_patch(Rectangle((v.xmin, v.ymin), v.xmax - v.xmin, v.ymax - v.ymin, fill=False,
-                               ls="--", lw=1.2, ec="#1f77b4", alpha=0.8))
-        ax.text(v.xmin + 0.05, v.ymax - 0.05, "측정 영역", va="top", fontsize=8, color="#1f77b4")
-        L = 3 * max(abs(v.xmin), abs(v.xmax), v.ymax) + 3
-        for sgn in (-1, 1):
-            a = np.radians(v.yaw_deg + sgn * v.fov_deg / 2)
-            ax.plot([0, L * np.sin(a)], [0, L * np.cos(a)], color="#bbb", lw=0.8, ls="--")
-        ax.add_patch(Circle((0, 0), C.NEAR_R, fill=False, ls=":", color="#888"))
-        ax.add_patch(Circle((0, 0), C.DOOR_R, color="#fdd0a2", alpha=0.6))
-        ax.text(0, C.DOOR_R + 0.05, "문 바로 앞", ha="center", fontsize=8, color="#a63603")
-        ax.text(C.NEAR_R * 0.72, C.NEAR_R * 0.72, "근처", fontsize=8, color="#666", clip_on=True)
-        ax.add_patch(Rectangle((-0.5, -0.35), 1.0, 0.2, color="#555"))
-        ax.plot([0], [0], marker="^", ms=11, color="black")
-        ax.text(0.15, -0.3, "문 / 레이더", fontsize=8)
+        if self._calibrated():
+            self._draw_calibrated(ax)
+        else:
+            v = self._view()
+            ax.set_xlim(v.xmin - VIEW_MARGIN, v.xmax + VIEW_MARGIN)
+            ax.set_ylim(min(v.ymin, 0.0) - 0.4, v.ymax + VIEW_MARGIN)
+            ax.set_title("위에서 본 모습 (레이더 = 문)", fontsize=11)
+            ax.set_xlabel("x (m) 좌우")
+            ax.set_ylabel("y (m) 앞")
+            # 측정 영역 (박스) + 시야각 (레이더에서 뻗는 점선)
+            ax.add_patch(Rectangle((v.xmin, v.ymin), v.xmax - v.xmin, v.ymax - v.ymin, fill=False,
+                                   ls="--", lw=1.2, ec="#1f77b4", alpha=0.8))
+            ax.text(v.xmin + 0.05, v.ymax - 0.05, "측정 영역", va="top", fontsize=8, color="#1f77b4")
+            L = 3 * max(abs(v.xmin), abs(v.xmax), v.ymax) + 3
+            for sgn in (-1, 1):
+                a = np.radians(v.yaw_deg + sgn * v.fov_deg / 2)
+                ax.plot([0, L * np.sin(a)], [0, L * np.cos(a)], color="#bbb", lw=0.8, ls="--")
+            ax.add_patch(Circle((0, 0), C.NEAR_R, fill=False, ls=":", color="#888"))
+            ax.add_patch(Circle((0, 0), C.DOOR_R, color="#fdd0a2", alpha=0.6))
+            ax.text(0, C.DOOR_R + 0.05, "문 바로 앞", ha="center", fontsize=8, color="#a63603")
+            ax.text(C.NEAR_R * 0.72, C.NEAR_R * 0.72, "근처", fontsize=8, color="#666", clip_on=True)
+            ax.add_patch(Rectangle((-0.5, -0.35), 1.0, 0.2, color="#555"))
+            ax.plot([0], [0], marker="^", ms=11, color="black")
+            ax.text(0.15, -0.3, "문 / 레이더", fontsize=8)
         self.artists = {}
         for k, tr in enumerate(self.session_tracks):
             col = TRACK_COLORS[k % len(TRACK_COLORS)]
@@ -615,6 +824,61 @@ class Viewer(ttk.Frame):
         self.now_line = tl.axvline(0, color="black", lw=1.2)
         self.fig.subplots_adjust(left=0.1, right=0.97, top=0.95, bottom=0.17)
 
+    def _draw_calibrated(self, ax):
+        """설치 환경 보정 적용: 문 기준 좌표(u: 문 벽을 따라, v: 문에서 바깥)로 바닥·구조물·나가는 곳·레이더를 그림"""
+        c = self.calib
+        reg = c.region()
+        door = c.door
+
+        def poly_door(poly):
+            u, v = door.floor_to_door([p[0] for p in poly], [p[1] for p in poly])
+            return np.column_stack([u, v])
+
+        extent = []
+        if c.floor:
+            fl = poly_door(c.floor)
+            ax.add_patch(Polygon(fl, closed=True, fill=False, ec="#555", lw=1.2))
+            extent.append(fl)
+        if c.area:                   # 측정 구역 (이 밖은 판정하지 않음)
+            ar = poly_door(c.area)
+            ax.add_patch(Polygon(ar, closed=True, fill=False, ls="--", lw=1.2, ec="#1f77b4", alpha=0.8))
+            ax.text(float(ar[:, 0].min()) + 0.05, float(ar[:, 1].max()) - 0.05, "측정 구역", va="top", fontsize=8,
+                    color="#1f77b4")
+            extent.append(ar)
+        for b in c.blockers:
+            ax.add_patch(Polygon(poly_door(b), closed=True, color="#9e9e9e", alpha=0.85, lw=0))
+        for ex in c.exits:
+            p = poly_door(ex["polygon"])
+            ax.add_patch(Polygon(p, closed=True, fill=False, ec="#e6550d", lw=1.6))
+            ax.text(float(p[:, 0].mean()), float(p[:, 1].mean()), ex.get("name", ""), fontsize=7,
+                    color="#e6550d", ha="center", va="bottom", clip_on=True)
+        if len(reg.exit_points):     # 외곽(나가는 곳)으로 보는 경계
+            eu, ev = door.floor_to_door(reg.exit_points[:, 0], reg.exit_points[:, 1])
+            ax.scatter(eu, ev, s=2, color="#fd8d3c", alpha=0.5, lw=0)
+        ru, rv = c.radar_in_door()
+        fx, fy, _, _ = c.radar.axes()
+        tx, ty = door.tangent
+        a0 = np.arctan2(fx * door.nx + fy * door.ny, fx * tx + fy * ty)      # 레이더 정면 (문 좌표)
+        for sgn in (-1, 1):
+            a = a0 + sgn * np.radians(c.hfov_deg / 2)
+            ax.plot([ru, ru + c.far_m * np.cos(a)], [rv, rv + c.far_m * np.sin(a)], color="#bbb", lw=0.8, ls="--")
+        ax.plot([ru], [rv], marker="o", ms=9, color="#1f77b4")
+        ax.text(ru + 0.12, rv + 0.12, "레이더", fontsize=8, color="#1f77b4")
+        ax.add_patch(Circle((0, 0), c.door_zone_radius, fill=False, ls=":", color="#a63603"))
+        ax.add_patch(Circle((0, 0), C.DOOR_R, color="#fdd0a2", alpha=0.6))
+        ax.add_patch(Rectangle((-0.5, -0.14), 1.0, 0.14, color="#555"))
+        ax.text(0.55, -0.32, f"문 ({door.name})" if door.name else "문", fontsize=8)
+        extent.append(np.array([[ru, rv], [0.0, 0.0], [0.0, 2.0]]))
+        if not c.floor and not c.area:
+            extent.append(np.array([[ru - c.far_m * .7, rv], [ru + c.far_m * .7, rv + c.far_m]]))
+        allp = np.vstack(extent)
+        lo, hi = allp.min(axis=0) - VIEW_MARGIN, allp.max(axis=0) + VIEW_MARGIN
+        ax.set_xlim(lo[0], hi[0])
+        ax.set_ylim(min(lo[1], -0.5), hi[1])
+        ax.set_title("위에서 본 모습 (문 기준 좌표 · 설치 환경 보정 적용)", fontsize=11)
+        ax.set_xlabel("u (m) 문 벽을 따라")
+        ax.set_ylabel("v (m) 문에서 바깥")
+
     @staticmethod
     def _bands(ax, t, labels, y, h):
         start = 0
@@ -627,7 +891,7 @@ class Viewer(ttk.Frame):
 
     # ------------------------------------------------------------------ 재생
     def toggle_play(self):
-        if not self.session_tracks:
+        if not self.session_tracks or self.live is not None:   # 실시간은 항상 최신을 따라감
             return
         self.playing = not self.playing
         self.play_btn.configure(text="⏸ 정지" if self.playing else "▶ 재생")
@@ -652,6 +916,8 @@ class Viewer(ttk.Frame):
         if self._slider_lock:
             return
         self.cur_t = float(v)
+        if self.live is not None:          # 실시간: 슬라이더를 끝에 두면 최신을 따라가고, 뒤로 당기면 멈춰서 봄
+            self._live_follow = self.cur_t >= self.t_hi - 0.3
         self._render()
 
     def _jump_to_camera(self, _e):
@@ -665,11 +931,16 @@ class Viewer(ttk.Frame):
         self._slider_lock = True
         self.time_scale.set(T)
         self._slider_lock = False
-        self.time_var.set(f"{T - self.t_lo:6.1f} / {self.t_hi - self.t_lo:.1f} 초")
+        if self._live_source() is not None:
+            self.time_var.set("● 최신" if T >= self.t_hi - 0.3 else f"{T - self.t_hi:6.1f}초 (과거)")
+        else:
+            self.time_var.set(f"{T - self.t_lo:6.1f} / {self.t_hi - self.t_lo:.1f} 초")
         self.now_line.set_xdata([T - self.t_lo])
 
+        # 실시간: 지금 시각이 마지막 프레임보다 조금 늦을 수 있어서, 그 정도는 아직 있는 것으로 봄
+        grace = 0.6 if self._live_source() is not None else 0.0
         active = [tr for tr in self.session_tracks
-                  if tr.t0 <= T <= tr.t1 and not getattr(tr, "out_of_range", False)]   # 영역 안 사람만
+                  if tr.t0 <= T <= tr.t1 + grace and not getattr(tr, "out_of_range", False)]   # 영역 안 사람만
         n_people = len(active)
         panel = []
         for tr in self.session_tracks:
@@ -679,7 +950,7 @@ class Viewer(ttk.Frame):
                 dot.set_offsets(np.empty((0, 2)))
                 label.set_text("")
                 continue
-            ended = T > tr.t1
+            ended = T > tr.t1 + grace
             i = int(np.searchsorted(tr.t_abs, T, side="right") - 1)
             i = max(0, min(i, len(tr.t_abs) - 1))
             j = int(np.searchsorted(tr.t_abs, tr.t_abs[i] - TRAIL_S))
@@ -704,7 +975,7 @@ class Viewer(ttk.Frame):
         self._write_panel(panel)
 
     def _out_text(self):
-        if C.model_region(self.models) is not None:
+        if self._region() is not None:
             return "측정 영역 밖"
         return f"감시 범위 {getattr(self.models, 'watch_r', C.WATCH_R):.1f}m 밖"
 
@@ -712,7 +983,7 @@ class Viewer(ttk.Frame):
         panel = sorted(panel, key=lambda p_: bool(getattr(p_[0], "out_of_range", False)))  # 영역 안 트랙 먼저
         parts = []
         for tr, i, ended, sit, prob, feat, n_people in panel:
-            obs = C.observations(tr, i, n_people, ended=ended, region=C.model_region(self.models))
+            obs = C.observations(tr, i, n_people, ended=ended, region=self._region())
             if getattr(tr, "out_of_range", False):
                 why = []
             elif ended:      # 사라진 뒤: 최종 판정 트리 + 정의 조건으로 바뀐 내용
@@ -850,7 +1121,12 @@ def main():
         i = args.index("--model")
         model = args[i + 1] if i + 1 < len(args) else None
         del args[i:i + 2]
-    Viewer(root, args or None, model_path=model).pack(fill="both", expand=True)
+    calib = None
+    if "--calib" in args:                   # --calib calibration.json (설치 환경 보정)
+        i = args.index("--calib")
+        calib = args[i + 1] if i + 1 < len(args) else None
+        del args[i:i + 2]
+    Viewer(root, args or None, model_path=model, calib_path=calib).pack(fill="both", expand=True)
     root.mainloop()
 
 
