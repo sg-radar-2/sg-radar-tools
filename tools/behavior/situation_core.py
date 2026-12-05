@@ -314,7 +314,7 @@ def clip_to_region(tr: "Track", region: Region, min_frames: int = 10) -> bool:
     return True
 
 
-def rows_from_pcr(path: str | Path) -> list[dict]:
+def rows_from_pcr(path: str | Path, with_height: bool = False) -> list[dict]:
     """.pcr을 바로 읽어서 트랙 CSV와 같은 행 목록으로 만든다 (tools/pcr/to_numpy_gui.pyw 사용)."""
     import importlib.machinery
     import importlib.util
@@ -333,11 +333,15 @@ def rows_from_pcr(path: str | Path) -> list[dict]:
     a = tn.pcr_to_arrays(path, with_points=False)
     names = {int(i): str(n) for i, n in zip(a["session_ids"], a["session_names"])}
     tg, dop = a["targets"], a["target_doppler"]
-    return [{
+    rows = [{
         "session": names.get(int(sid), str(sid)), "time_s": t[0], "frame_id": int(t[1]),
         "target_id": int(t[2]), "x": t[3], "y": t[4], "status": int(t[5]), "n_points": int(n),
         "doppler_mean": d[0], "doppler_std": d[2],
     } for t, sid, n, d in zip(tg, a["target_session"], a["target_n_points"], dop)]
+    if with_height and "target_box" in a:
+        for row, box in zip(rows, a["target_box"]):
+            row["z"] = (float(box[4]) + float(box[5])) / 2
+    return rows
 
 
 def load_rows(path: str | Path) -> list[dict]:

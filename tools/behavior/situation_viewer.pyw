@@ -66,6 +66,7 @@ from matplotlib.patches import Circle, Polygon, Rectangle  # noqa: E402
 import live_source as L  # noqa: E402
 import scenario_sim as S  # noqa: E402
 import situation_core as C  # noqa: E402
+from radar_pose import correct_rows, pose_matrix  # noqa: E402
 
 for _name in ("Malgun Gothic", "AppleGothic", "NanumGothic", "Noto Sans CJK KR", "Noto Sans CJK JP"):
     if any(f.name == _name for f in font_manager.fontManager.ttflist):
@@ -90,17 +91,45 @@ LIVE_WINDOW_S = 180.0       # 실시간: 최근 이 시간만 판정·표시 (�
 LIVE_NAME = "실시간 (Radar Studio)"
 
 
+def _raw_display_xy(tracks, raw, corrected):
+    """판정에 사용한 프레임과 같은 원본 PCR 좌표를 표시용으로만 저장."""
+    lookup = {}
+    for r, c in zip(raw, corrected):
+        if C._f(r.get("n_points"), 999) < C.MIN_POINTS:
+            continue
+        key = (r.get("session") or "Session #0", int(float(r["target_id"])),
+               float(r["time_s"]), float(c["x"]), float(c["y"]))
+        lookup[key] = (float(r["x"]), float(r["y"]))
+    for tr in tracks:
+        xy = np.full((len(tr.t_abs), 2), np.nan)
+        ids = tr.target_ids or [tr.target_id]
+        for i, (t, x, y) in enumerate(zip(tr.t_abs, tr.x, tr.y)):
+            if tr.hidden is not None and tr.hidden[i]:
+                # 기존 정지 추정 구간과 같이 직전 위치를 유지 (원본 좌표 기준).
+                if i:
+                    xy[i] = xy[i - 1] if tr.hidden[i - 1] else np.mean(xy[max(0, i - 5):i], axis=0)
+                continue
+            for tid in ids:
+                key = (tr.session, tid, float(t), float(x), float(y))
+                if key in lookup:
+                    xy[i] = lookup[key]
+                    break
+        tr.view_x = C._trailing_mean(tr.t, xy[:, 0], C.SMOOTH_S)
+        tr.view_y = C._trailing_mean(tr.t, xy[:, 1], C.SMOOTH_S)
+
+
 class Viewer(ttk.Frame):
     def __init__(self, master, initial=None, model_path: str | None = None, calib_path: str | None = None):
         super().__init__(master)
         self.models: C.Models | None = None
-        self.calib = None                 # 설치 환경 보정 (calibration.Calibration), 없으면 레이더 = 문
+        self.calib = None
         self._calib_path = calib_path
-        # 연 파일들: {"name", "path", "rows"(가짜 시나리오만), "raw"(판정 전 트랙), "tracks"(판정 결과),
+        # 연 파일들: {"name", "path", "rows"(가짜 시나리오만), "raw"(PCR 원본 행 / 기타 판정 전 트랙), "tracks"(판정 결과),
         #             "gen"(어느 모델로 판정했는지), "busy", "error"}
         self.sources: list[dict] = []
         self.cur = -1
-        self.gen = 0                      # 모델이 바뀔 때마다 1씩 증가 → 다시 판정
+        self.gen = 0                      # 모델/레이더 위치가 바뀌면 1씩 증가 → 다시 판정
+        self.radar_pose = (0., 0., 0., 0., 0., 0.)
         self._cv = threading.Condition()
         self._q: queue.Queue = queue.Queue()
         self._worker: threading.Thread | None = None
@@ -154,6 +183,7 @@ class Viewer(ttk.Frame):
         self.file_combo.pack(side="left", padx=2)
         self.file_combo.bind("<<ComboboxSelected>>", lambda e: self.select_source(self.file_combo.current()))
         ttk.Button(fbar, text="▶", width=3, command=lambda: self.step_file(1)).pack(side="left")
+        ttk.Button(fbar, text="레이더 위치 설정...", command=self.set_radar_pose).pack(side="left", padx=8)
         self.load_var = tk.StringVar()
         ttk.Label(fbar, textvariable=self.load_var, foreground="#555").pack(side="left", padx=10)
 
@@ -351,9 +381,21 @@ class Viewer(ttk.Frame):
         self._set_calib(calib, Path(path).name)
 
     def _set_calib(self, calib, name):
+        if calib is not None and any(self.radar_pose):
+            messagebox.showwarning(
+                "보정 모드 충돌",
+                "수동 레이더 위치 설정을 기본값으로 "
+                "되돌린 후 환경 보정을 적용하세요."
+            )
+            return
         with self._cv:
             self.calib = calib
-            self.gen += 1                  # 열려 있는 파일은 새 보정으로 다시 판정
+            self.gen += 1
+
+            for src in self.sources:
+                if not src.get("live"):
+                    src["error"] = None
+
             self._cv.notify_all()
         self.calib_off_btn.configure(state="normal" if calib is not None else "disabled")
         if calib is not None:
@@ -373,6 +415,62 @@ class Viewer(ttk.Frame):
             self._set_models(C.load_models(p), Path(p).name)
         except Exception as exc:
             messagebox.showerror("모델 열기 실패", str(exc))
+
+    def set_radar_pose(self):
+        dlg = tk.Toplevel(self)
+        dlg.title("레이더 위치 설정 (기본 위치 기준)")
+        dlg.transient(self.winfo_toplevel())
+        ttk.Label(dlg, text="PCR에 적용할 상대 이동량(m)과 회전각(°)\n"
+                            "회전: 오른손 기준 x → y → z, 0은 기존 설정 유지").grid(
+                                row=0, column=0, columnspan=2, padx=12, pady=10)
+        values = [tk.StringVar(value=str(v)) for v in self.radar_pose]
+        for i, (name, var) in enumerate(zip(
+                ("x 이동 (m)", "y 이동 (m)", "높이 변화 (m)",
+                 "x 회전 (°)", "y 회전 (°)", "z 회전 (°)"), values), 1):
+            ttk.Label(dlg, text=name).grid(row=i, column=0, sticky="w", padx=12, pady=3)
+            ttk.Entry(dlg, textvariable=var, width=14).grid(row=i, column=1, padx=12, pady=3)
+
+        def apply():
+            try:
+                pose = tuple(float(v.get()) for v in values)
+                if not np.isfinite(pose).all():
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("입력 오류", "유한한 숫자를 입력해주세요.", parent=dlg)
+                return
+            if any(pose) and self.calib is not None:
+                messagebox.showwarning(
+                    "보정 모드 충돌",
+                    "환경 보정을 먼저 끈 후 "
+                    "레이더 위치를 설정하세요.",
+                    parent=dlg
+                )
+                return
+            dlg.destroy()
+            if pose == self.radar_pose:
+                return
+            self._stop()
+            with self._cv:
+                self.radar_pose = pose
+                self.gen += 1
+                for src in self.sources:
+                    if str(src.get("path", "")).lower().endswith(".pcr"):
+                        src["error"] = None
+                    elif src["tracks"] is not None and src["gen"] == self.gen - 1:
+                        src["gen"] = self.gen     # CSV/가짜 시나리오는 그대로
+                self._cv.notify_all()
+            self._fill_results()
+            if self.sources:
+                self.select_source(self.cur)
+
+        buttons = ttk.Frame(dlg)
+        buttons.grid(row=7, column=0, columnspan=2, pady=12)
+        ttk.Button(buttons, text="기본값", command=lambda: [v.set("0") for v in values]).pack(side="left")
+        ttk.Button(buttons, text="적용", command=apply).pack(side="left", padx=5)
+        ttk.Button(buttons, text="취소", command=dlg.destroy).pack(side="left")
+        dlg.bind("<Return>", lambda e: apply())
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.grab_set()
 
     # ------------------------------------------------------------------ 파일 여러 개
     @staticmethod
@@ -673,14 +771,49 @@ class Viewer(ttk.Frame):
                     i = self._next_job()
                 src = self.sources[i]
                 src["busy"] = True
-                gen, models, calib, owner = self.gen, self.models, self.calib, self.sources
+                gen, models, calib, owner, pose = (
+                    self.gen,
+                    self.models,
+                    self.calib,
+                    self.sources,
+                    self.radar_pose,
+                )
             try:
                 raw = src["raw"]
-                if raw is None:                       # 처음 한 번만 파일을 읽음
-                    rows = src["rows"] if src["rows"] is not None else C.load_rows(src["path"])
-                    raw = C.tracks_from_rows(rows)
-                # 판정은 복사본에 (모델·보정을 바꿔도 원본 트랙은 그대로 두고 다시 판정)
-                tracks = C.analyze([copy.copy(tr) for tr in raw], models, calib=calib)
+                is_pcr = str(src.get("path", "")).lower().endswith(".pcr")
+
+                if is_pcr:
+                    if raw is None:
+                        raw = C.rows_from_pcr(
+                            src["path"], with_height=True
+                        )
+
+                    if calib is None and any(pose):
+                        spec = src.get("spec") or C.pcr_spec(src["path"]) or {}
+                        rows = correct_rows(
+                            raw, pose,
+                            base_z=spec.get("pos_z", 0.0)
+                        )
+                    else:
+                        rows = raw
+
+                    tracks = C.tracks_from_rows(rows)
+
+                else:
+                    if raw is None:
+                        rows = (
+                            src["rows"]
+                            if src["rows"] is not None
+                            else C.load_rows(src["path"])
+                        )
+                        raw = C.tracks_from_rows(rows)
+
+                    tracks = [copy.copy(tr) for tr in raw]
+
+                tracks = C.analyze(tracks, models, calib=calib)
+
+                if is_pcr and calib is None and any(pose):
+                    _raw_display_xy(tracks, raw, rows)
                 self._q.put((owner, i, gen, raw, tracks, None))
             except Exception as exc:  # noqa: BLE001
                 self._q.put((owner, i, gen, None, None, f"{type(exc).__name__}: {exc}"))
@@ -696,7 +829,8 @@ class Viewer(ttk.Frame):
                     src = self.sources[i]
                     src["busy"] = False
                     if err:
-                        src["error"] = err
+                        if gen == self.gen:
+                            src["error"] = err
                     else:
                         src["raw"] = raw
                         if gen == self.gen:
@@ -749,30 +883,156 @@ class Viewer(ttk.Frame):
         ax.set_axis_on()
         ax.set_aspect("equal", adjustable="box")
         ax.grid(True, alpha=0.3)
+
         if self._calibrated():
             self._draw_calibrated(ax)
+
         else:
             v = self._view()
-            ax.set_xlim(v.xmin - VIEW_MARGIN, v.xmax + VIEW_MARGIN)
-            ax.set_ylim(min(v.ymin, 0.0) - 0.4, v.ymax + VIEW_MARGIN)
-            ax.set_title("위에서 본 모습 (레이더 = 문)", fontsize=11)
+
+            ax.set_xlim(
+                v.xmin - VIEW_MARGIN,
+                v.xmax + VIEW_MARGIN
+            )
+            ax.set_ylim(
+                min(v.ymin, 0.0) - 0.4,
+                v.ymax + VIEW_MARGIN
+            )
+
+            is_pcr = str(
+                self.sources[self.cur].get("path", "")
+            ).lower().endswith(".pcr")
+
+            pose = (
+                self.radar_pose
+                if is_pcr and self.calib is None
+                else (0.,) * 6
+            )
+
+            moved = any(pose)
+            M = pose_matrix(pose)
+
+            if moved:
+                xlo, xhi = ax.get_xlim()
+                ylo, yhi = ax.get_ylim()
+
+                ax.set_xlim(
+                    min(xlo, pose[0] - VIEW_MARGIN),
+                    max(xhi, pose[0] + VIEW_MARGIN)
+                )
+                ax.set_ylim(
+                    min(ylo, pose[1] - VIEW_MARGIN),
+                    max(yhi, pose[1] + VIEW_MARGIN)
+                )
+
+            ax.set_title(
+                "위에서 본 모습 (원본 궤적 / 변경된 레이더)"
+                if moved
+                else "위에서 본 모습 (레이더 = 문)",
+                fontsize=11
+            )
             ax.set_xlabel("x (m) 좌우")
             ax.set_ylabel("y (m) 앞")
-            # 측정 영역 (박스) + 시야각 (레이더에서 뻗는 점선)
-            ax.add_patch(Rectangle((v.xmin, v.ymin), v.xmax - v.xmin, v.ymax - v.ymin, fill=False,
-                                   ls="--", lw=1.2, ec="#1f77b4", alpha=0.8))
-            ax.text(v.xmin + 0.05, v.ymax - 0.05, "측정 영역", va="top", fontsize=8, color="#1f77b4")
-            L = 3 * max(abs(v.xmin), abs(v.xmax), v.ymax) + 3
+
+            ax.add_patch(Rectangle(
+                (v.xmin, v.ymin),
+                v.xmax - v.xmin,
+                v.ymax - v.ymin,
+                fill=False,
+                ls="--",
+                lw=1.2,
+                ec="#1f77b4",
+                alpha=0.8
+            ))
+
+            ax.text(
+                v.xmin + 0.05,
+                v.ymax - 0.05,
+                "측정 영역",
+                va="top",
+                fontsize=8,
+                color="#1f77b4"
+            )
+
+            ray_len = 3 * max(
+                abs(v.xmin), abs(v.xmax), v.ymax
+            ) + 3
+
             for sgn in (-1, 1):
-                a = np.radians(v.yaw_deg + sgn * v.fov_deg / 2)
-                ax.plot([0, L * np.sin(a)], [0, L * np.cos(a)], color="#bbb", lw=0.8, ls="--")
-            ax.add_patch(Circle((0, 0), C.NEAR_R, fill=False, ls=":", color="#888"))
-            ax.add_patch(Circle((0, 0), C.DOOR_R, color="#fdd0a2", alpha=0.6))
-            ax.text(0, C.DOOR_R + 0.05, "문 바로 앞", ha="center", fontsize=8, color="#a63603")
-            ax.text(C.NEAR_R * 0.72, C.NEAR_R * 0.72, "근처", fontsize=8, color="#666", clip_on=True)
-            ax.add_patch(Rectangle((-0.5, -0.35), 1.0, 0.2, color="#555"))
-            ax.plot([0], [0], marker="^", ms=11, color="black")
-            ax.text(0.15, -0.3, "문 / 레이더", fontsize=8)
+                a = np.radians(
+                    v.yaw_deg + sgn * v.fov_deg / 2
+                )
+
+                end = M @ [
+                    ray_len * np.sin(a),
+                    ray_len * np.cos(a),
+                    0, 1
+                ]
+
+                ax.plot(
+                    [pose[0], end[0]],
+                    [pose[1], end[1]],
+                    color="#bbb",
+                    lw=0.8,
+                    ls="--"
+                )
+
+            ax.add_patch(Circle(
+                (0, 0), C.NEAR_R,
+                fill=False, ls=":", color="#888"
+            ))
+
+            ax.add_patch(Circle(
+                (0, 0), C.DOOR_R,
+                color="#fdd0a2", alpha=0.6
+            ))
+
+            ax.text(
+                0, C.DOOR_R + 0.05,
+                "문 바로 앞",
+                ha="center",
+                fontsize=8,
+                color="#a63603"
+            )
+
+            ax.text(
+                C.NEAR_R * 0.72,
+                C.NEAR_R * 0.72,
+                "근처",
+                fontsize=8,
+                color="#666",
+                clip_on=True
+            )
+
+            ax.add_patch(Rectangle(
+                (-0.5, -0.35),
+                1.0, 0.2,
+                color="#555"
+            ))
+
+            ax.plot(
+                [pose[0]], [pose[1]],
+                marker="^", ms=11, color="black"
+            )
+
+            if moved:
+                ax.text(0.15, -0.3, "문", fontsize=8)
+
+                ax.annotate(
+                    f"레이더 (높이 변화 {pose[2]:g}m)\n"
+                    f"회전 ({pose[3]:g}°, {pose[4]:g}°, {pose[5]:g}°)",
+                    (pose[0], pose[1]),
+                    xytext=(6, 7),
+                    textcoords="offset points",
+                    fontsize=8
+                )
+            else:
+                ax.text(
+                    0.15, -0.3,
+                    "문 / 레이더",
+                    fontsize=8
+                )
+
         self.artists = {}
         for k, tr in enumerate(self.session_tracks):
             col = TRACK_COLORS[k % len(TRACK_COLORS)]
@@ -954,14 +1214,15 @@ class Viewer(ttk.Frame):
             i = int(np.searchsorted(tr.t_abs, T, side="right") - 1)
             i = max(0, min(i, len(tr.t_abs) - 1))
             j = int(np.searchsorted(tr.t_abs, tr.t_abs[i] - TRAIL_S))
-            trail.set_data(tr.xs[j:i + 1], tr.ys[j:i + 1])
-            dot.set_offsets([[tr.xs[i], tr.ys[i]]])
+            xs, ys = getattr(tr, "view_x", tr.xs), getattr(tr, "view_y", tr.ys)
+            trail.set_data(xs[j:i + 1], ys[j:i + 1])
+            dot.set_offsets([[xs[i], ys[i]]])
             hidden = tr.hidden is not None and bool(tr.hidden[i])
             dot.set_alpha(0.35 if ended or hidden else 1.0)      # 흐림 = 사라짐 또는 레이더가 놓친 정지
             sit = tr.final_pred if ended else str(tr.sit_pred[i])
             prob = tr.final_prob if ended else float(tr.sit_prob[i])
             label.set_text(f"{C.track_name(tr)} {sit}")
-            label.set_position((tr.xs[i] + 0.15, tr.ys[i] + 0.15))
+            label.set_position((xs[i] + 0.15, ys[i] + 0.15))
             label.get_bbox_patch().set_facecolor(COLORS.get(sit, "white"))
             label.set_color("white" if sit in (S.LOITER, S.REPEAT) else "black")
             feat = tr.final_feat if ended else tr.sfeat[i]
